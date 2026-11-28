@@ -3,18 +3,20 @@ import chromadb
 import requests
 from dotenv import load_dotenv
 from pypdf import PdfReader
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import SentenceTransformer, CrossEncoder
 
 load_dotenv()
 
 CHROMA_DIR = "chroma_db"
 COLLECTION = "docs"
 EMBED_MODEL = "all-MiniLM-L6-v2"
+RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L6-v2"
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 150
 TOP_K = 4
 
 _embedder = None
+_reranker = None
 
 
 def get_embedder():
@@ -22,6 +24,13 @@ def get_embedder():
     if _embedder is None:
         _embedder = SentenceTransformer(EMBED_MODEL)
     return _embedder
+
+
+def get_reranker():
+    global _reranker
+    if _reranker is None:
+        _reranker = CrossEncoder(RERANK_MODEL)
+    return _reranker
 
 
 def _client():
@@ -97,13 +106,19 @@ def retrieve(query, k=TOP_K):
     if col.count() == 0:
         return []
     q_emb = get_embedder().encode([query]).tolist()
-    res = col.query(query_embeddings=q_emb, n_results=min(k, col.count()))
-    return [
+    res = col.query(query_embeddings=q_emb, n_results=min(FETCH_K, col.count()))
+    hits = [
         {"text": d, "source": m["source"], "page": m["page"], "distance": dist}
         for d, m, dist in zip(
             res["documents"][0], res["metadatas"][0], res["distances"][0]
         )
     ]
+    # Rerank: score each (question, chunk) pair, keep the best k
+    scores = get_reranker().predict([(query, h["text"]) for h in hits])
+    for h, s in zip(hits, scores):
+        h["score"] = float(s)
+    hits.sort(key=lambda h: h["score"], reverse=True)
+    return hits[:k]
 
 
 def call_llm(system, messages, max_tokens=1000):
