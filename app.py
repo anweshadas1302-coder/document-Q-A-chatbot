@@ -30,7 +30,9 @@ for m in st.session_state.messages:
         if m.get("sources"):
             with st.expander("Sources"):
                 for s in m["sources"]:
-                    st.markdown(f"**{s['source']}, page {s['page']}**")
+                    st.markdown(
+                        f"**{s['source']}, page {s['page']}** · relevance {s.get('score', 0):.2f}"
+                    )
                     st.caption(s["text"][:400] + "...")
 
 if question := st.chat_input("Ask something about your documents"):
@@ -52,7 +54,9 @@ if question := st.chat_input("Ask something about your documents"):
         if sources:
             with st.expander("Sources"):
                 for s in sources:
-                    st.markdown(f"**{s['source']}, page {s['page']}**")
+                    st.markdown(
+                        f"**{s['source']}, page {s['page']}** · relevance {s.get('score', 0):.2f}"
+                    )
                     st.caption(s["text"][:400] + "...")
 
     st.session_state.messages.append(
