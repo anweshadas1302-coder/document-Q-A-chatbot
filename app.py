@@ -46,16 +46,45 @@ with st.sidebar:
     # ----- Upload and index -----
     st.header("Documents")
     files = st.file_uploader("Upload PDFs", type="pdf", accept_multiple_files=True)
+    use_ocr = st.checkbox(
+        "OCR scanned pages",
+        value=True,
+        help="Reads text from image-only pages. Slower, needs Tesseract installed.",
+    )
     if st.button("Index documents", disabled=not files):
-        with st.spinner("Reading, chunking and embedding..."):
-            total = 0
-            for f in files:
-                total += rag.ingest_pdf(f, f.name)
-        st.session_state.flash = f"Indexed {total} chunks from {len(files)} file(s)."
+        total_chunks = total_ocr = 0
+        ocr_problem = None
+        bar = st.progress(0.0, text="Starting...")
+        for n, f in enumerate(files):
+
+            def update(done, total, n=n, name=f.name):
+                frac = (n + done / total) / len(files)
+                bar.progress(frac, text=f"{name}: page {done}/{total}")
+
+            result = rag.ingest_pdf(f, f.name, ocr=use_ocr, progress=update)
+            total_chunks += result["chunks"]
+            total_ocr += result["ocr_pages"]
+            ocr_problem = ocr_problem or result["ocr_error"]
+        bar.empty()
+
+        msg = f"Indexed {total_chunks} chunks from {len(files)} file(s)."
+        if total_ocr:
+            msg += f" OCR was used on {total_ocr} scanned page(s)."
+        if ocr_problem:
+            msg += (
+                " Some pages looked scanned but OCR could not run "
+                f"({ocr_problem[:120]}). See the README for Tesseract setup."
+            )
+        kind = "warning" if ocr_problem else "success"
+        if total_chunks == 0:
+            kind = "error"
+            msg = "No text found. Is this a scanned PDF? Turn on OCR and install Tesseract."
+        st.session_state.flash = (kind, msg)
         st.rerun()
 
     if st.session_state.flash:
-        st.success(st.session_state.flash)
+        kind, msg = st.session_state.flash
+        getattr(st, kind)(msg)
         st.session_state.flash = None
 
     # ----- Indexed files: delete and filter -----
