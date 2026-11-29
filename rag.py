@@ -1,6 +1,9 @@
 import json
 import os
 import re
+import shutil
+import subprocess
+import time
 
 import chromadb
 import requests
@@ -106,12 +109,29 @@ def ingest_pdf(file, filename):
             metadatas=metas[s:s + 500],
             embeddings=embeddings[s:s + 500],
         )
-    _bm25_cache = None  # force the keyword index to rebuild
+    _bm25_cache = None
     return len(docs)
 
 
 def count_chunks():
     return get_collection().count()
+
+
+# ---------- Manage documents ----------
+def list_documents():
+    """Return {filename: number_of_chunks} for everything indexed."""
+    data = get_collection().get(include=["metadatas"])
+    counts = {}
+    for m in data["metadatas"]:
+        counts[m["source"]] = counts.get(m["source"], 0) + 1
+    return counts
+
+
+def delete_document(source):
+    """Remove every chunk that came from one file."""
+    global _bm25_cache
+    get_collection().delete(where={"source": source})
+    _bm25_cache = None
 
 
 # ---------- Keyword index (BM25) ----------
@@ -129,31 +149,44 @@ def get_bm25():
 
 
 # ---------- Retrieve: vector + BM25 -> fuse -> rerank ----------
-def retrieve(query, k=TOP_K, hybrid=True):
+def retrieve(query, k=TOP_K, hybrid=True, sources=None):
+    """sources: optional list of filenames to search in. None means all files."""
     col = get_collection()
-    n = col.count()
+
+    where = None
+    if sources:
+        sources = list(sources)
+        where = (
+            {"source": sources[0]}
+            if len(sources) == 1
+            else {"source": {"$in": sources}}
+        )
+        n = len(col.get(where=where, include=[])["ids"])
+    else:
+        n = col.count()
     if n == 0:
         return []
 
-    pool = {}   # id -> chunk info
-    fused = {}  # id -> fusion score
+    pool = {}
+    fused = {}
 
-    # 1) Vector search
     q_emb = get_embedder().encode([query]).tolist()
-    res = col.query(query_embeddings=q_emb, n_results=min(FETCH_K, n))
+    res = col.query(query_embeddings=q_emb, n_results=min(FETCH_K, n), where=where)
     for rank, (id_, d, m) in enumerate(
         zip(res["ids"][0], res["documents"][0], res["metadatas"][0])
     ):
         pool[id_] = {"text": d, "source": m["source"], "page": m["page"]}
         fused[id_] = fused.get(id_, 0) + 1 / (RRF_K + rank + 1)
 
-    # 2) Keyword search (BM25), merged with Reciprocal Rank Fusion
     if hybrid:
         bm25, ids, docs, metas = get_bm25()
         scores = bm25.get_scores(tokenize(query))
         top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
-        for rank, i in enumerate(top[:FETCH_K]):
-            if scores[i] <= 0:
+        rank = 0
+        for i in top:
+            if rank >= FETCH_K or scores[i] <= 0:
+                break
+            if sources and metas[i]["source"] not in sources:
                 continue
             pool[ids[i]] = {
                 "text": docs[i],
@@ -161,16 +194,90 @@ def retrieve(query, k=TOP_K, hybrid=True):
                 "page": metas[i]["page"],
             }
             fused[ids[i]] = fused.get(ids[i], 0) + 1 / (RRF_K + rank + 1)
+            rank += 1
 
     candidates = sorted(fused, key=fused.get, reverse=True)[:FETCH_K]
     hits = [dict(pool[i]) for i in candidates]
 
-    # 3) Rerank with a cross-encoder
     scores = get_reranker().predict([(query, h["text"]) for h in hits])
     for h, s in zip(hits, scores):
         h["score"] = float(s)
     hits.sort(key=lambda h: h["score"], reverse=True)
     return hits[:k]
+
+
+# ---------- Ollama: check, auto-start, settings ----------
+def ollama_url():
+    return os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
+
+
+def ollama_model():
+    return os.getenv("LLM_MODEL") or "llama3.2:1b"
+
+
+def _ollama_up():
+    try:
+        return requests.get(ollama_url(), timeout=2).status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def ensure_ollama(wait_seconds=60):
+    """Make sure the Ollama server is running. Start it if it is not."""
+    if _ollama_up():
+        return
+
+    exe = shutil.which("ollama")
+    if exe is None:
+        raise RuntimeError(
+            "Ollama is not installed or not on PATH. "
+            "Install it from https://ollama.com and restart the app."
+        )
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(
+        [exe, "serve"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+
+    for _ in range(wait_seconds):
+        time.sleep(1)
+        if _ollama_up():
+            return
+
+    raise RuntimeError(
+        "Ollama did not start in time. Close other apps to free memory, "
+        "then open a terminal and run: ollama serve"
+    )
+
+
+def _ollama_payload(system, messages, stream):
+    return {
+        "model": ollama_model(),
+        "messages": [{"role": "system", "content": system}] + messages,
+        "stream": stream,
+        "options": {"num_ctx": 2048},
+        "keep_alive": "10m",
+    }
+
+
+def _check_ollama_response(r):
+    if r.status_code == 404:
+        raise RuntimeError(
+            f"Model '{ollama_model()}' is not downloaded. "
+            f"Run: ollama pull {ollama_model()}"
+        )
+    r.raise_for_status()
+
+
+def _require_key(env_name):
+    if not os.getenv(env_name):
+        raise RuntimeError(
+            f"No API key found. Enter your key in the sidebar under "
+            f"'Language model', or set {env_name} in your .env file."
+        )
 
 
 # ---------- LLM (normal) ----------
@@ -179,6 +286,7 @@ def call_llm(system, messages, max_tokens=1000):
     model = os.getenv("LLM_MODEL")
 
     if provider == "anthropic":
+        _require_key("ANTHROPIC_API_KEY")
         import anthropic
         client = anthropic.Anthropic()
         r = client.messages.create(
@@ -190,6 +298,7 @@ def call_llm(system, messages, max_tokens=1000):
         return r.content[0].text
 
     if provider == "openai":
+        _require_key("OPENAI_API_KEY")
         from openai import OpenAI
         client = OpenAI()
         r = client.chat.completions.create(
@@ -200,17 +309,19 @@ def call_llm(system, messages, max_tokens=1000):
         return r.choices[0].message.content
 
     if provider == "ollama":
-        url = os.getenv("OLLAMA_URL", "http://localhost:11434")
-        r = requests.post(
-            f"{url}/api/chat",
-            json={
-                "model": model or "llama3.2",
-                "messages": [{"role": "system", "content": system}] + messages,
-                "stream": False,
-            },
-            timeout=300,
-        )
-        r.raise_for_status()
+        ensure_ollama()
+        try:
+            r = requests.post(
+                f"{ollama_url()}/api/chat",
+                json=_ollama_payload(system, messages, False),
+                timeout=600,
+            )
+        except requests.RequestException:
+            raise RuntimeError(
+                "Lost connection to Ollama. It may have run out of memory. "
+                "Close other apps and try again."
+            )
+        _check_ollama_response(r)
         return r.json()["message"]["content"]
 
     raise ValueError(f"Unknown LLM_PROVIDER: {provider}")
@@ -222,6 +333,7 @@ def stream_llm(system, messages, max_tokens=1000):
     model = os.getenv("LLM_MODEL")
 
     if provider == "anthropic":
+        _require_key("ANTHROPIC_API_KEY")
         import anthropic
         client = anthropic.Anthropic()
         with client.messages.stream(
@@ -234,6 +346,7 @@ def stream_llm(system, messages, max_tokens=1000):
                 yield text
 
     elif provider == "openai":
+        _require_key("OPENAI_API_KEY")
         from openai import OpenAI
         client = OpenAI()
         stream = client.chat.completions.create(
@@ -247,26 +360,28 @@ def stream_llm(system, messages, max_tokens=1000):
                 yield chunk.choices[0].delta.content
 
     elif provider == "ollama":
-        url = os.getenv("OLLAMA_URL", "http://localhost:11434")
-        with requests.post(
-            f"{url}/api/chat",
-            json={
-                "model": model or "llama3.2",
-                "messages": [{"role": "system", "content": system}] + messages,
-                "stream": True,
-            },
-            stream=True,
-            timeout=300,
-        ) as r:
-            r.raise_for_status()
-            for line in r.iter_lines():
-                if not line:
-                    continue
-                data = json.loads(line)
-                if data.get("message", {}).get("content"):
-                    yield data["message"]["content"]
-                if data.get("done"):
-                    break
+        ensure_ollama()
+        try:
+            with requests.post(
+                f"{ollama_url()}/api/chat",
+                json=_ollama_payload(system, messages, True),
+                stream=True,
+                timeout=600,
+            ) as r:
+                _check_ollama_response(r)
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    if data.get("message", {}).get("content"):
+                        yield data["message"]["content"]
+                    if data.get("done"):
+                        break
+        except requests.RequestException:
+            raise RuntimeError(
+                "Lost connection to Ollama. It may have run out of memory. "
+                "Close other apps and try again."
+            )
 
     else:
         raise ValueError(f"Unknown LLM_PROVIDER: {provider}")
@@ -293,9 +408,9 @@ SYSTEM_PROMPT = (
 )
 
 
-def _build_prompt(question, history, hybrid):
+def _build_prompt(question, history, hybrid, sources):
     standalone = condense_question(question, history or [])
-    hits = retrieve(standalone, hybrid=hybrid)
+    hits = retrieve(standalone, hybrid=hybrid, sources=sources)
     if not hits:
         return None, []
     context = "\n\n".join(
@@ -305,8 +420,8 @@ def _build_prompt(question, history, hybrid):
 
 
 # ---------- Full pipeline (normal, used by evaluate.py) ----------
-def answer(question, history=None, hybrid=True):
-    user_msg, hits = _build_prompt(question, history, hybrid)
+def answer(question, history=None, hybrid=True, sources=None):
+    user_msg, hits = _build_prompt(question, history, hybrid, sources)
     if not hits:
         return "No documents are indexed yet. Upload a PDF first.", []
     reply = call_llm(SYSTEM_PROMPT, [{"role": "user", "content": user_msg}])
@@ -314,9 +429,9 @@ def answer(question, history=None, hybrid=True):
 
 
 # ---------- Full pipeline (streaming, used by the app) ----------
-def answer_stream(question, history=None, hybrid=True):
+def answer_stream(question, history=None, hybrid=True, sources=None):
     """Returns (text_generator, source_chunks)."""
-    user_msg, hits = _build_prompt(question, history, hybrid)
+    user_msg, hits = _build_prompt(question, history, hybrid, sources)
     if not hits:
         def empty():
             yield "No documents are indexed yet. Upload a PDF first."
