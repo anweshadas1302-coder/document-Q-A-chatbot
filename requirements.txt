@@ -6,3 +6,7 @@ python-dotenv
 requests
 anthropic
 openai
+rank-bm25
+pymupdf
+pytesseract
+pillow
