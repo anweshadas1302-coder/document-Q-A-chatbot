@@ -8,9 +8,10 @@ import time
 import chromadb
 import requests
 from dotenv import load_dotenv
-from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder, SentenceTransformer
+
+from ocr import extract_pages
 
 load_dotenv()
 
@@ -62,15 +63,7 @@ def reset_collection():
         pass
 
 
-# ---------- Load and chunk ----------
-def load_pdf(file):
-    reader = PdfReader(file)
-    return [
-        {"page": i + 1, "text": page.extract_text() or ""}
-        for i, page in enumerate(reader.pages)
-    ]
-
-
+# ---------- Chunking ----------
 def chunk_text(text, size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
     text = " ".join(text.split())
     chunks, start = [], 0
@@ -88,17 +81,25 @@ def chunk_text(text, size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
 
 
 # ---------- Embed and store ----------
-def ingest_pdf(file, filename):
+def ingest_pdf(file, filename, ocr=True, progress=None):
+    """
+    Index one PDF. Returns a dict:
+      {"chunks": int, "ocr_pages": int, "ocr_error": str or None}
+    """
     global _bm25_cache
-    pages = load_pdf(file)
+    data = file.getvalue() if hasattr(file, "getvalue") else file.read()
+    pages, ocr_pages, ocr_error = extract_pages(data, ocr, progress)
+
     ids, docs, metas = [], [], []
     for p in pages:
         for i, chunk in enumerate(chunk_text(p["text"])):
             ids.append(f"{filename}-p{p['page']}-c{i}")
             docs.append(chunk)
             metas.append({"source": filename, "page": p["page"]})
+
+    result = {"chunks": len(docs), "ocr_pages": ocr_pages, "ocr_error": ocr_error}
     if not docs:
-        return 0
+        return result
 
     embeddings = get_embedder().encode(docs, show_progress_bar=False).tolist()
     col = get_collection()
@@ -110,7 +111,7 @@ def ingest_pdf(file, filename):
             embeddings=embeddings[s:s + 500],
         )
     _bm25_cache = None
-    return len(docs)
+    return result
 
 
 def count_chunks():
